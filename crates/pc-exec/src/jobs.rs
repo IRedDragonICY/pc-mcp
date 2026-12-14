@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,9 @@ pub const MAX_BACKGROUND_TIMEOUT_SECS: u64 = 3600;
 
 /// Grace period after `SIGTERM` before escalating to `SIGKILL` during cancellation.
 const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(2);
+
+/// Maximum character length for a background job's human-readable command preview.
+const MAX_COMMAND_PREVIEW_CHARS: usize = 160;
 
 /// Pure-std bounded counting semaphore replacing `tokio::sync::Semaphore`.
 #[derive(Debug)]
@@ -137,6 +140,24 @@ pub struct JobSummary {
     pub finished_at: Option<String>,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
+}
+
+/// Live monitoring snapshot for a tracked background job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobMonitorEntry {
+    pub job_id: String,
+    pub workspace: String,
+    pub program: String,
+    pub command_preview: String,
+    pub pid: Option<u32>,
+    pub status: JobStatus,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub started_at: String,
+    pub elapsed_ms: u64,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub output_tail: String,
 }
 
 /// Incremental poll result using monotonic byte offsets.
@@ -253,19 +274,38 @@ impl MonotonicLogBuffer {
         }
     }
 
+    /// Reads up to the last `max_len` bytes currently retained in the buffer.
+    pub fn read_tail(&self, max_len: usize) -> Vec<u8> {
+        if max_len == 0 || self.buf.is_empty() {
+            return Vec::new();
+        }
+        let take = self.buf.len().min(max_len);
+        let skip = self.buf.len().saturating_sub(take);
+        let mut bytes = Vec::with_capacity(take);
+        for b in self.buf.iter().skip(skip) {
+            bytes.push(*b);
+        }
+        bytes
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
 }
 
 struct JobState {
+    seq: u64,
     job_id: String,
     workspace: String,
     program: String,
+    command_preview: String,
+    pid: Option<u32>,
     status: JobStatus,
     exit_code: Option<i32>,
     started_at: String,
     finished_at: Option<String>,
+    started_instant: Instant,
+    finished_instant: Option<Instant>,
     stdout: MonotonicLogBuffer,
     stderr: MonotonicLogBuffer,
     cancel_flag: Arc<AtomicBool>,
@@ -277,6 +317,8 @@ impl std::fmt::Debug for JobState {
             .field("job_id", &self.job_id)
             .field("workspace", &self.workspace)
             .field("program", &self.program)
+            .field("command_preview", &self.command_preview)
+            .field("pid", &self.pid)
             .field("status", &self.status)
             .field("exit_code", &self.exit_code)
             .field("started_at", &self.started_at)
@@ -301,6 +343,52 @@ impl JobState {
             stderr_bytes: self.stderr.total_bytes(),
         }
     }
+
+    fn monitor_entry(&self, tail_bytes: usize) -> JobMonitorEntry {
+        let elapsed = match self.finished_instant {
+            Some(finished) => finished.saturating_duration_since(self.started_instant),
+            None => self.started_instant.elapsed(),
+        };
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+
+        let output_tail = if tail_bytes == 0 {
+            String::new()
+        } else {
+            let out_raw = self.stdout.read_tail(tail_bytes);
+            let err_raw = self.stderr.read_tail(tail_bytes);
+            let out_text = redact_secrets(&String::from_utf8_lossy(&out_raw));
+            let err_text = redact_secrets(&String::from_utf8_lossy(&err_raw));
+            let combined = match (out_text.is_empty(), err_text.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => out_text,
+                (true, false) => err_text,
+                (false, false) => {
+                    if out_text.ends_with('\n') {
+                        format!("{out_text}{err_text}")
+                    } else {
+                        format!("{out_text}\n{err_text}")
+                    }
+                }
+            };
+            tail_utf8_bytes(&combined, tail_bytes)
+        };
+
+        JobMonitorEntry {
+            job_id: self.job_id.clone(),
+            workspace: self.workspace.clone(),
+            program: self.program.clone(),
+            command_preview: self.command_preview.clone(),
+            pid: self.pid,
+            status: self.status,
+            exit_code: self.exit_code,
+            timed_out: matches!(self.status, JobStatus::TimedOut),
+            started_at: self.started_at.clone(),
+            elapsed_ms,
+            stdout_bytes: self.stdout.total_bytes(),
+            stderr_bytes: self.stderr.total_bytes(),
+            output_tail,
+        }
+    }
 }
 
 /// Bounded registry of background jobs for long-running builds and tests.
@@ -308,6 +396,7 @@ impl JobState {
 pub struct JobRegistry {
     jobs: RwLock<HashMap<String, Arc<Mutex<JobState>>>>,
     max_jobs: usize,
+    next_seq: AtomicU64,
 }
 
 impl Default for JobRegistry {
@@ -325,6 +414,7 @@ impl JobRegistry {
         Self {
             jobs: RwLock::new(HashMap::new()),
             max_jobs: max_jobs.max(1),
+            next_seq: AtomicU64::new(1),
         }
     }
 
@@ -376,6 +466,8 @@ impl JobRegistry {
             .unwrap_or(DEFAULT_BACKGROUND_TIMEOUT_SECS)
             .clamp(1, MAX_BACKGROUND_TIMEOUT_SECS);
 
+        let command_preview = build_command_preview(&program, &cmd);
+
         let mut child = cmd.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 PcError::NotFound(format!("executable not found: {err}"))
@@ -384,6 +476,7 @@ impl JobRegistry {
             }
         })?;
 
+        let pid = Some(child.id());
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
@@ -396,15 +489,21 @@ impl JobRegistry {
 
         let job_id = pc_core::util::uuid_v4();
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
 
         let state = Arc::new(Mutex::new(JobState {
+            seq,
             job_id: job_id.clone(),
             workspace,
             program,
+            command_preview,
+            pid,
             status: JobStatus::Running,
             exit_code: None,
             started_at: pc_core::util::utc_now_rfc3339(),
             finished_at: None,
+            started_instant: Instant::now(),
+            finished_instant: None,
             stdout: MonotonicLogBuffer::new(MAX_JOB_STREAM_BYTES),
             stderr: MonotonicLogBuffer::new(MAX_JOB_STREAM_BYTES),
             cancel_flag: Arc::clone(&cancel_flag),
@@ -456,6 +555,32 @@ impl JobRegistry {
             .collect();
         summaries.sort_by(|a, b| b.started_at.cmp(&a.started_at));
         summaries
+    }
+
+    /// Returns live monitoring snapshots for all tracked background jobs,
+    /// sorted with `Running` jobs first, then newest started first.
+    pub fn snapshot_jobs(&self, tail_bytes: usize) -> Vec<JobMonitorEntry> {
+        let mut rows: Vec<(u64, JobMonitorEntry)> = self
+            .jobs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|state| {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.seq, guard.monitor_entry(tail_bytes))
+            })
+            .collect();
+
+        rows.sort_by(|(seq_a, a), (seq_b, b)| {
+            let a_running = a.status == JobStatus::Running;
+            let b_running = b.status == JobStatus::Running;
+            b_running
+                .cmp(&a_running)
+                .then_with(|| b.started_at.cmp(&a.started_at))
+                .then_with(|| seq_b.cmp(seq_a))
+        });
+
+        rows.into_iter().map(|(_, entry)| entry).collect()
     }
 
     /// Polls a background job's incremental output from monotonic byte offsets.
@@ -662,6 +787,50 @@ fn supervise_background_job(
     guard.status = final_status;
     guard.exit_code = exit_code;
     guard.finished_at = Some(pc_core::util::utc_now_rfc3339());
+    guard.finished_instant = Some(Instant::now());
+}
+
+fn build_command_preview(program: &str, cmd: &Command) -> String {
+    let mut parts = Vec::new();
+    let prog = program.trim();
+    if !prog.is_empty() {
+        parts.push(prog.to_owned());
+    }
+    for arg in cmd.get_args() {
+        let piece = arg.to_string_lossy();
+        let collapsed: String = piece.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            parts.push(collapsed);
+        }
+    }
+    let joined = redact_secrets(&parts.join(" "));
+    truncate_chars(&joined, MAX_COMMAND_PREVIEW_CHARS)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn tail_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || s.is_empty() {
+        return String::new();
+    }
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s.get(start..).unwrap_or_default().to_owned()
 }
 
 /// Sends graceful `SIGTERM` on Unix without `unsafe`, waiting briefly before falling back to `SIGKILL`.
@@ -756,5 +925,101 @@ mod tests {
             .unwrap();
         assert!(poll2.stdout.is_empty());
         assert_eq!(poll2.next_stdout_offset, poll1.next_stdout_offset);
+    }
+
+    #[test]
+    fn job_registry_snapshot_jobs_tracks_preview_tail_and_sorts_running_first() {
+        let dir = pc_core::util::TempDir::new().unwrap();
+        let registry = JobRegistry::with_capacity(4);
+        let sem = Arc::new(SyncSemaphore::new(4));
+
+        // 1. Oldest completed job (also tests command_preview truncation to <= 160 chars).
+        let long_arg = "a".repeat(220);
+        let cmd_old = build_safe_command("echo", &[long_arg, "old_tail_marker".to_owned()], dir.path());
+        let job_old = registry
+            .spawn_job("main".to_owned(), "echo".to_owned(), cmd_old, Some(10), sem.acquire_owned())
+            .unwrap();
+
+        // Wait until job_old finishes.
+        for _ in 0..50 {
+            let snap = registry.snapshot_jobs(128);
+            if snap
+                .iter()
+                .any(|j| j.job_id == job_old.job_id && j.status == JobStatus::Completed)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 2. Active running job (started BEFORE job_new, must still sort FIRST because it is Running).
+        let cmd_running = build_safe_command(
+            "sh",
+            &["-c".to_owned(), "echo live_progress_tail; sleep 5".to_owned()],
+            dir.path(),
+        );
+        let job_running = registry
+            .spawn_job(
+                "main".to_owned(),
+                "sh".to_owned(),
+                cmd_running,
+                Some(10),
+                sem.acquire_owned(),
+            )
+            .unwrap();
+
+        // 3. Newest completed job (started AFTER job_running).
+        let cmd_new = build_safe_command("echo", &["newest_done_tail".to_owned()], dir.path());
+        let job_new = registry
+            .spawn_job("main".to_owned(), "echo".to_owned(), cmd_new, Some(10), sem.acquire_owned())
+            .unwrap();
+
+        // Wait for job_new to finish and job_running to flush its live stdout line.
+        for _ in 0..50 {
+            let snap = registry.snapshot_jobs(128);
+            let new_done = snap
+                .iter()
+                .any(|j| j.job_id == job_new.job_id && j.status == JobStatus::Completed);
+            let running_has_tail = snap
+                .iter()
+                .any(|j| j.job_id == job_running.job_id && j.output_tail.contains("live_progress_tail"));
+            if new_done && running_has_tail {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let snap = registry.snapshot_jobs(64);
+        assert_eq!(snap.len(), 3);
+
+        // Running job must be first, followed by newest completed, then oldest completed.
+        assert_eq!(snap[0].job_id, job_running.job_id);
+        assert_eq!(snap[0].status, JobStatus::Running);
+        assert!(snap[0].pid.is_some());
+        assert!(!snap[0].timed_out);
+        assert!(!snap[0].started_at.is_empty());
+        assert!(snap[0].command_preview.contains("sh -c"));
+        assert!(snap[0].output_tail.contains("live_progress_tail"));
+
+        assert_eq!(snap[1].job_id, job_new.job_id);
+        assert_eq!(snap[1].status, JobStatus::Completed);
+        assert_eq!(snap[1].exit_code, Some(0));
+        assert_eq!(snap[1].command_preview, "echo newest_done_tail");
+        assert!(snap[1].output_tail.contains("newest_done_tail"));
+
+        assert_eq!(snap[2].job_id, job_old.job_id);
+        assert_eq!(snap[2].status, JobStatus::Completed);
+        assert!(snap[2].command_preview.chars().count() <= MAX_COMMAND_PREVIEW_CHARS);
+        assert!(snap[2].command_preview.ends_with("..."));
+        assert!(snap[2].output_tail.contains("old_tail_marker"));
+
+        // Verify tail_bytes cap is respected strictly.
+        let tiny_snap = registry.snapshot_jobs(10);
+        for entry in &tiny_snap {
+            assert!(entry.output_tail.len() <= 10);
+        }
+
+        // Clean up the sleeping background job.
+        let _ = registry.cancel(&job_running.job_id);
     }
 }

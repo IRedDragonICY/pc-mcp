@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use pc_auth::AuthService;
 use pc_core::{
-    ComputerScope, MountMode, PcState, SecurityProfile, ShutdownSignal, ToolCallRecord,
+    ComputerScope, MountMode, PcError, PcState, SecurityProfile, ShutdownSignal, ToolCallRecord,
 };
+use pc_exec::{ExecEngine, JobMonitorEntry, JobStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::CliResult;
@@ -36,6 +37,7 @@ pub struct AdminContext {
     pub state: Arc<PcState>,
     pub auth: Arc<AuthService>,
     pub tunnel: Arc<crate::tunnel::TunnelController>,
+    pub exec: Option<Arc<ExecEngine>>,
     pub shutdown: ShutdownSignal,
     pub started_at: Instant,
 }
@@ -117,6 +119,41 @@ pub struct AdminLogsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClearLogsResponse {
     pub cleared: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminJobEntry {
+    pub job_id: String,
+    pub workspace: String,
+    pub program: String,
+    pub command_preview: String,
+    pub pid: Option<u32>,
+    pub status: String, // e.g. "running", "completed", "failed", "timed_out", "cancelled"
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub started_at: String,
+    pub elapsed_ms: u64,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub output_tail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminJobsResponse {
+    pub running_count: usize,
+    pub total_count: usize,
+    pub jobs: Vec<AdminJobEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CancelJobRequest {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CancelJobResponse {
+    pub ok: bool,
+    pub job_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -438,6 +475,11 @@ fn dispatch_admin_request(ctx: &AdminContext, req: &AdminHttpRequest) -> AdminHt
         ("POST", "/admin/tunnel/toggle") => handle_tunnel_toggle(ctx),
         ("GET", "/admin/logs") => handle_logs(ctx),
         ("POST", "/admin/logs/clear") => handle_logs_clear(ctx),
+        ("GET", "/admin/jobs") => handle_jobs(ctx),
+        ("POST", "/admin/jobs/cancel") => match parse_json_body::<CancelJobRequest>(&req.body) {
+            Ok(payload) => handle_jobs_cancel(ctx, payload),
+            Err(resp) => resp,
+        },
         (
             _,
             "/admin/status"
@@ -449,7 +491,9 @@ fn dispatch_admin_request(ctx: &AdminContext, req: &AdminHttpRequest) -> AdminHt
             | "/admin/stop"
             | "/admin/tunnel/toggle"
             | "/admin/logs"
-            | "/admin/logs/clear",
+            | "/admin/logs/clear"
+            | "/admin/jobs"
+            | "/admin/jobs/cancel",
         ) => AdminHttpResponse::empty(405, "Method Not Allowed"),
         _ => AdminHttpResponse::empty(404, "Not Found"),
     }
@@ -585,6 +629,84 @@ fn handle_logs_clear(ctx: &AdminContext) -> AdminHttpResponse {
     AdminHttpResponse::json(200, "OK", &ClearLogsResponse { cleared: true })
 }
 
+fn job_status_str(status: JobStatus) -> &'static str {
+    match status {
+        JobStatus::Running => "running",
+        JobStatus::Completed => "completed",
+        JobStatus::Failed => "failed",
+        JobStatus::TimedOut => "timed_out",
+        JobStatus::Cancelled => "cancelled",
+    }
+}
+
+fn to_admin_job_entry(entry: JobMonitorEntry) -> AdminJobEntry {
+    AdminJobEntry {
+        job_id: entry.job_id,
+        workspace: entry.workspace,
+        program: entry.program,
+        command_preview: entry.command_preview,
+        pid: entry.pid,
+        status: job_status_str(entry.status).to_string(),
+        exit_code: entry.exit_code,
+        timed_out: entry.timed_out,
+        started_at: entry.started_at,
+        elapsed_ms: entry.elapsed_ms,
+        stdout_bytes: entry.stdout_bytes,
+        stderr_bytes: entry.stderr_bytes,
+        output_tail: entry.output_tail,
+    }
+}
+
+fn handle_jobs(ctx: &AdminContext) -> AdminHttpResponse {
+    let jobs: Vec<AdminJobEntry> = ctx
+        .exec
+        .as_ref()
+        .map(|exec| {
+            exec.snapshot_jobs(1024)
+                .into_iter()
+                .map(to_admin_job_entry)
+                .collect()
+        })
+        .unwrap_or_default();
+    let running_count = jobs.iter().filter(|job| job.status == "running").count();
+    let total_count = jobs.len();
+    AdminHttpResponse::json(
+        200,
+        "OK",
+        &AdminJobsResponse {
+            running_count,
+            total_count,
+            jobs,
+        },
+    )
+}
+
+fn handle_jobs_cancel(ctx: &AdminContext, req: CancelJobRequest) -> AdminHttpResponse {
+    let job_id = req.job_id.trim();
+    if job_id.is_empty() {
+        return AdminHttpResponse::error(400, "Bad Request", "job_id must not be empty");
+    }
+
+    let Some(exec) = ctx.exec.as_ref() else {
+        return AdminHttpResponse::error(400, "Bad Request", "exec engine is not available");
+    };
+
+    match exec.cancel_job(job_id) {
+        Ok(summary) => AdminHttpResponse::json(
+            200,
+            "OK",
+            &CancelJobResponse {
+                ok: true,
+                job_id: summary.job_id,
+            },
+        ),
+        Err(PcError::NotFound(msg)) => {
+            AdminHttpResponse::error(404, "Not Found", PcError::NotFound(msg).to_string())
+        }
+        Err(err) => AdminHttpResponse::error(400, "Bad Request", err.to_string()),
+    }
+}
+
 /// Minimal zero-dependency loopback HTTP/1.1 client for talking to the running daemon.
 #[derive(Debug, Clone)]
 pub struct AdminClient {
@@ -614,6 +736,21 @@ impl AdminClient {
     pub fn clear_logs(&self) -> CliResult<ClearLogsResponse> {
         let (status, body) = self.request("POST", "/admin/logs/clear", Some(b"{}"))?;
         parse_json_response(status, &body, "clear_logs")
+    }
+
+    pub fn jobs(&self) -> CliResult<AdminJobsResponse> {
+        let (status, body) = self.request("GET", "/admin/jobs", None)?;
+        parse_json_response(status, &body, "jobs")
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> CliResult<String> {
+        let payload = serde_json::to_vec(&CancelJobRequest {
+            job_id: job_id.to_string(),
+        })
+        .map_err(|err| format!("failed to serialize cancel_job request: {err}"))?;
+        let (status, body) = self.request("POST", "/admin/jobs/cancel", Some(&payload))?;
+        let resp: CancelJobResponse = parse_json_response(status, &body, "cancel_job")?;
+        Ok(resp.job_id)
     }
 
     pub fn pair(
@@ -891,6 +1028,64 @@ mod tests {
         let parsed: PauseResponse = parse_json_response(status, &body, "pause")?;
         assert!(parsed.writes_paused);
         assert!(parsed.computer_paused);
+        Ok(())
+    }
+
+    #[test]
+    fn roundtrips_admin_jobs_and_cancel_payloads() -> CliResult<()> {
+        assert_eq!(job_status_str(JobStatus::Running), "running");
+        assert_eq!(job_status_str(JobStatus::Completed), "completed");
+        assert_eq!(job_status_str(JobStatus::Failed), "failed");
+        assert_eq!(job_status_str(JobStatus::TimedOut), "timed_out");
+        assert_eq!(job_status_str(JobStatus::Cancelled), "cancelled");
+
+        let jobs_resp = AdminHttpResponse::json(
+            200,
+            "OK",
+            &AdminJobsResponse {
+                running_count: 1,
+                total_count: 1,
+                jobs: vec![AdminJobEntry {
+                    job_id: "job-1".to_string(),
+                    workspace: "home".to_string(),
+                    program: "bash".to_string(),
+                    command_preview: "sleep 30".to_string(),
+                    pid: Some(4242),
+                    status: "running".to_string(),
+                    exit_code: None,
+                    timed_out: false,
+                    started_at: "2026-12-14T09:00:00Z".to_string(),
+                    elapsed_ms: 1250,
+                    stdout_bytes: 12,
+                    stderr_bytes: 0,
+                    output_tail: "hello world\n".to_string(),
+                }],
+            },
+        );
+        let raw = jobs_resp.to_http_bytes();
+        let (status, body) = parse_http_response(&raw)?;
+        assert_eq!(status, 200);
+        let parsed: AdminJobsResponse = parse_json_response(status, &body, "jobs")?;
+        assert_eq!(parsed.running_count, 1);
+        assert_eq!(parsed.total_count, 1);
+        assert_eq!(parsed.jobs.len(), 1);
+        assert_eq!(parsed.jobs[0].job_id, "job-1");
+
+        let cancel_resp = AdminHttpResponse::json(
+            200,
+            "OK",
+            &CancelJobResponse {
+                ok: true,
+                job_id: "job-1".to_string(),
+            },
+        );
+        let raw_cancel = cancel_resp.to_http_bytes();
+        let (cancel_status, cancel_body) = parse_http_response(&raw_cancel)?;
+        assert_eq!(cancel_status, 200);
+        let parsed_cancel: CancelJobResponse =
+            parse_json_response(cancel_status, &cancel_body, "cancel_job")?;
+        assert!(parsed_cancel.ok);
+        assert_eq!(parsed_cancel.job_id, "job-1");
         Ok(())
     }
 }

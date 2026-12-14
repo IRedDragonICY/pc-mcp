@@ -46,6 +46,7 @@ COMMANDS:
   stdio                        Run zero-overhead local stdio MCP transport
   pair                         Mint a one-time 2-minute pairing code on the running daemon
   status, st                   Display live status from the running daemon
+  jobs [cancel <job_id>]       List tracked background jobs or cancel a running job
   revoke                       Revoke all active OAuth sessions and tokens
   stop                         Gracefully stop the running daemon and close active tunnels
   pause                        Pause mutating writes and/or computer-use actions
@@ -103,6 +104,7 @@ enum Commands {
     Revoke,
     Stop,
     Status,
+    Jobs(JobsArgs),
     Tui,
     Doctor,
     InstallService(InstallServiceArgs),
@@ -206,6 +208,11 @@ impl Default for PairArgs {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct PauseArgs {
     computer_only: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct JobsArgs {
+    cancel: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -380,6 +387,7 @@ fn parse_cli(args: &[String], env: &EnvDefaults) -> CliResult<Cli> {
             reject_extra_args("status", &sub_args)?;
             Commands::Status
         }
+        Some("jobs") => Commands::Jobs(parse_jobs_args(&sub_args)?),
         Some("tui") => {
             reject_extra_args("tui", &sub_args)?;
             Commands::Tui
@@ -549,6 +557,38 @@ fn parse_pause_args(args: &[String]) -> CliResult<PauseArgs> {
                 ));
             }
         }
+    }
+    Ok(out)
+}
+
+fn parse_jobs_args(args: &[String]) -> CliResult<JobsArgs> {
+    let mut out = JobsArgs::default();
+    let mut idx = 0;
+    while idx < args.len() {
+        let raw = &args[idx];
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "cancel" => {
+                if out.cancel.is_some() {
+                    return Err("duplicate cancel argument for `pc jobs`".to_string());
+                }
+                let val = take_opt_value("cancel", None, args, &mut idx)?;
+                out.cancel = Some(val);
+            }
+            "--cancel" => {
+                if out.cancel.is_some() {
+                    return Err("duplicate --cancel option for `pc jobs`".to_string());
+                }
+                let val = take_opt_value("--cancel", inline, args, &mut idx)?;
+                out.cancel = Some(val);
+            }
+            _ => {
+                return Err(format!(
+                    "unknown argument '{raw}' for `pc jobs` (usage: `pc jobs [cancel <job_id>]`)"
+                ));
+            }
+        }
+        idx += 1;
     }
     Ok(out)
 }
@@ -790,6 +830,58 @@ fn run_main(cli: Cli) -> CliResult<()> {
             }
             Ok(())
         }
+        Commands::Jobs(args) => {
+            let client = AdminClient::new(admin_addr)?;
+            if let Some(job_id) = args.cancel {
+                let cancelled_id = client.cancel_job(&job_id)?;
+                if cli.json {
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "job_id": cancelled_id,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload)
+                            .map_err(|err| format!("failed to format cancel_job response: {err}"))?
+                    );
+                } else {
+                    println!("Cancelled job {cancelled_id}.");
+                }
+            } else {
+                let resp = client.jobs()?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&resp)
+                            .map_err(|err| format!("failed to format jobs response: {err}"))?
+                    );
+                } else {
+                    println!(
+                        "Tracked Jobs: {} running / {} total",
+                        resp.running_count, resp.total_count
+                    );
+                    for job in &resp.jobs {
+                        let pid = job
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "  - {} [{}] pid={} ws={} {} ({}ms, out={}B, err={}B) {}",
+                            job.job_id,
+                            job.status,
+                            pid,
+                            job.workspace,
+                            job.program,
+                            job.elapsed_ms,
+                            job.stdout_bytes,
+                            job.stderr_bytes,
+                            job.command_preview
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
         Commands::Tui => {
             let client = AdminClient::new(admin_addr)?;
             tui::run_tui(client)
@@ -964,7 +1056,12 @@ fn apply_stdio_overrides(config: &mut PcConfig, args: &StdioArgs) -> CliResult<(
 
 fn build_services(
     config: PcConfig,
-) -> CliResult<(Arc<PcState>, Arc<AuthService>, Arc<McpServer>)> {
+) -> CliResult<(
+    Arc<PcState>,
+    Arc<AuthService>,
+    Arc<ExecEngine>,
+    Arc<McpServer>,
+)> {
     std::fs::create_dir_all(&config.data_dir)
         .map_err(|err| format!("failed to create data_dir {}: {err}", config.data_dir.display()))?;
 
@@ -996,10 +1093,10 @@ fn build_services(
         Arc::clone(&state),
         Arc::clone(&auth),
         workspace,
-        exec,
+        Arc::clone(&exec),
         computer,
     ));
-    Ok((state, auth, mcp))
+    Ok((state, auth, exec, mcp))
 }
 
 fn run_up(
@@ -1018,7 +1115,7 @@ fn run_up(
     let listen_mcp = config.listen_mcp;
     let listen_admin = config.listen_admin;
 
-    let (state, auth, mcp) = build_services(config)?;
+    let (state, auth, exec, mcp) = build_services(config)?;
 
     let mcp_listener = TcpListener::bind(listen_mcp)
         .map_err(|err| format!("failed to bind MCP listener on {listen_mcp}: {err}"))?;
@@ -1050,6 +1147,7 @@ fn run_up(
         state: Arc::clone(&state),
         auth: Arc::clone(&auth),
         tunnel: Arc::clone(&tunnel_controller),
+        exec: Some(Arc::clone(&exec)),
         shutdown: shutdown.clone(),
         started_at: Instant::now(),
     };
@@ -1150,7 +1248,7 @@ fn run_up(
 }
 
 fn run_stdio(config: PcConfig) -> CliResult<()> {
-    let (_state, _auth, mcp) = build_services(config)?;
+    let (_state, _auth, _exec, mcp) = build_services(config)?;
     mcp.run_stdio()
         .map_err(|err| format!("stdio MCP transport failed: {err}"))
 }
@@ -1427,6 +1525,23 @@ mod tests {
             parse_test(&["st"])?.action,
             CliAction::Run(Commands::Status)
         ));
+        assert!(matches!(
+            parse_test(&["jobs"])?.action,
+            CliAction::Run(Commands::Jobs(JobsArgs { cancel: None }))
+        ));
+        assert_eq!(
+            parse_test(&["jobs", "cancel", "job-42"])?.action,
+            CliAction::Run(Commands::Jobs(JobsArgs {
+                cancel: Some("job-42".to_string())
+            }))
+        );
+        assert_eq!(
+            parse_test(&["jobs", "--cancel=job-99"])?.action,
+            CliAction::Run(Commands::Jobs(JobsArgs {
+                cancel: Some("job-99".to_string())
+            }))
+        );
+        assert!(parse_test(&["jobs", "cancel"]).is_err());
 
         assert!(matches!(
             parse_test(&["tui"])?.action,

@@ -140,7 +140,13 @@ impl WarmShellWorker {
         let stdout_prefix = format!("\n{sentinel}:");
         let stderr_marker = format!("\n{sentinel}\n");
 
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Ok(WarmShellOutcome::FallbackToOneShot);
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        };
 
         let needs_evict = match guard.as_mut() {
             Some(proc) => !matches!(proc.child.try_wait(), Ok(None)),

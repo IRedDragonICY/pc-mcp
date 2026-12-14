@@ -130,7 +130,7 @@ pub fn run_search_indexed(
     let search_root = if has_subpath {
         mount_root.join(&rel_subpath)
     } else {
-        mount_root
+        mount_root.clone()
     };
 
     secrets.check_path(&rel_subpath, Some(&search_root))?;
@@ -159,18 +159,31 @@ pub fn run_search_indexed(
         SearchMode::LiteralInsensitive(needle_bytes)
     };
 
-    let indexed_files = jail.get_or_build_file_index(&resolved_mount)?;
     let subpath_prefix = has_subpath.then(|| WorkspaceJail::format_rel_path(&rel_subpath));
+    let subpath_files;
+    let full_index;
+    let indexed_files: &[crate::IndexedFile] = if let Some(ref prefix) = subpath_prefix {
+        subpath_files = crate::jail::walk_subpath_files(
+            &mount_root,
+            &search_root,
+            prefix,
+            crate::jail::MAX_INDEXED_FILES,
+        );
+        &subpath_files
+    } else {
+        full_index = jail.get_or_build_file_index(&resolved_mount)?;
+        &full_index
+    };
     let glob_pattern = req
         .glob
         .as_deref()
         .map(str::trim)
         .filter(|pat| !pat.is_empty());
 
-    let trigram_candidates = if !req.is_regex && needle_bytes.len() >= 3 {
+    let trigram_candidates = if !has_subpath && !req.is_regex && needle_bytes.len() >= 3 {
         jail.content_cache().query_trigram_candidates(
             &resolved_mount,
-            &indexed_files,
+            indexed_files,
             needle_bytes,
         )
     } else {
@@ -885,5 +898,41 @@ mod tests {
             },
         );
         assert!(matches!(err, Err(PcError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn search_subpath_does_not_build_full_workspace_index() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("src/sub/hit.rs"), "pub fn target_symbol() {}\n").unwrap();
+        fs::write(root.join("other/miss.rs"), "pub fn target_symbol() {}\n").unwrap();
+
+        let (jail, secrets) = test_jail_and_secrets(root);
+        let resp = run_search(
+            &jail,
+            &secrets,
+            SearchRequest {
+                mount: "repo".to_string(),
+                path: Some("src/sub".to_string()),
+                query: "target_symbol".to_string(),
+                is_regex: false,
+                case_sensitive: true,
+                glob: None,
+                max_results: None,
+                max_bytes: None,
+                context_lines: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(resp.matches.len(), 1);
+        assert_eq!(resp.matches[0].path, "src/sub/hit.rs");
+        assert!(
+            !jail.has_cached_file_index("repo"),
+            "subpath search must not trigger a full-workspace file index build"
+        );
     }
 }

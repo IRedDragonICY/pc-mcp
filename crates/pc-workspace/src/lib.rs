@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 use pc_core::{PcError, PcState};
 
@@ -66,10 +66,12 @@ struct CachedMountIndex {
     files: Arc<[IndexedFile]>,
 }
 
-/// Thread-safe, lazily built per-mount in-memory file index with root `mtime` staleness checks.
+/// Thread-safe, lazily built per-mount in-memory file index with root `mtime` staleness checks
+/// and per-alias singleflight build locking.
 #[derive(Debug, Default, Clone)]
 pub struct FileIndex {
     mounts: Arc<RwLock<HashMap<String, CachedMountIndex>>>,
+    build_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl FileIndex {
@@ -83,6 +85,26 @@ impl FileIndex {
     /// or if `mount_root`'s directory modification time changed since indexing.
     #[must_use]
     pub fn get_or_build(&self, alias: &str, mount_root: &Path) -> Arc<[IndexedFile]> {
+        let current_mtime = dir_mtime(mount_root);
+        {
+            let guard = self.mounts.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(alias) {
+                if cached.root_mtime == current_mtime {
+                    return Arc::clone(&cached.files);
+                }
+            }
+        }
+
+        let build_lock = {
+            let mut locks = self.build_locks.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                locks
+                    .entry(alias.to_string())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _build_guard = build_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         let current_mtime = dir_mtime(mount_root);
         {
             let guard = self.mounts.read().unwrap_or_else(|e| e.into_inner());
@@ -173,6 +195,12 @@ impl WorkspaceEngine {
         self.jail.invalidate_file_index(alias);
     }
 
+    /// Invalidates only the cached content for a single modified file without wiping
+    /// the workspace's cached file index.
+    pub fn invalidate_file_content(&self, alias: &str, rel_path: &str) {
+        self.jail.invalidate_file_content(alias, rel_path);
+    }
+
     /// Returns mounted workspace metadata and write-pause status.
     #[must_use]
     pub fn workspace_info(&self) -> WorkspaceInfoResponse {
@@ -234,7 +262,7 @@ impl WorkspaceEngine {
     pub fn fs_edit(&self, req: EditRequest) -> Result<EditResponse, PcError> {
         self.ensure_writes_enabled()?;
         let resp = edit::run_edit(&self.jail, &self.checkpoints, &self.secrets, req)?;
-        self.invalidate_index(&resp.mount);
+        self.invalidate_file_content(&resp.mount, &resp.path);
         Ok(resp)
     }
 
@@ -242,7 +270,11 @@ impl WorkspaceEngine {
     pub fn fs_write(&self, req: WriteFileRequest) -> Result<WriteFileResponse, PcError> {
         self.ensure_writes_enabled()?;
         let resp = edit::run_write_file(&self.jail, &self.checkpoints, &self.secrets, req)?;
-        self.invalidate_index(&resp.mount);
+        if resp.created {
+            self.invalidate_index(&resp.mount);
+        } else {
+            self.invalidate_file_content(&resp.mount, &resp.path);
+        }
         Ok(resp)
     }
 

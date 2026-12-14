@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use pc_core::{MountMode, PcError, SecurityProfile};
@@ -170,6 +170,12 @@ impl WarmPythonWorker {
         code: &str,
         timeout_secs: u64,
     ) -> Result<WarmExecOutcome, PcError> {
+        let mut guard = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(WarmExecOutcome::FallbackToOneShot),
+        };
+
         let Some(cwd_str) = workdir.to_str() else {
             return Ok(WarmExecOutcome::FallbackToOneShot);
         };
@@ -178,8 +184,6 @@ impl WarmPythonWorker {
             .map_err(|err| PcError::Internal(format!("failed to encode python request: {err}")))?;
         req_line.push('\n');
         let req_bytes = req_line.as_bytes();
-
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         let needs_evict = match guard.as_mut() {
             Some(proc) => {
@@ -954,5 +958,75 @@ mod tests {
         .unwrap();
         assert_eq!(r4.exit_code, Some(1));
         assert!(r4.stderr.contains("ValueError: boom"));
+    }
+
+    #[test]
+    fn warm_python_worker_falls_back_to_parallel_oneshot_when_busy() {
+        let dir = pc_core::util::TempDir::new().unwrap();
+        let worker = Arc::new(WarmPythonWorker::new());
+
+        // Pre-warm the worker so the first concurrent call acquires it immediately.
+        let warm_resp = execute_python_script_with_worker(
+            "test".to_owned(),
+            dir.path(),
+            MountMode::ReadWrite,
+            false,
+            PythonRunRequest {
+                workspace: None,
+                code: "print('ready')\n".to_owned(),
+                cwd: None,
+                timeout_secs: Some(10),
+                max_output_bytes: Some(4096),
+                profile: SecurityProfile::Elevated,
+            },
+            Some(&worker),
+        )
+        .unwrap();
+        assert_eq!(warm_resp.exit_code, Some(0));
+
+        let started = Instant::now();
+        let mut handles = Vec::new();
+        for idx in 0..3 {
+            let worker_ref = Arc::clone(&worker);
+            let root = dir.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                execute_python_script_with_worker(
+                    "test".to_owned(),
+                    &root,
+                    MountMode::ReadWrite,
+                    false,
+                    PythonRunRequest {
+                        workspace: None,
+                        code: format!(
+                            "import os, time\ntime.sleep(0.35)\nprint(f'{{os.getpid()}}:{idx}')\n"
+                        ),
+                        cwd: None,
+                        timeout_secs: Some(10),
+                        max_output_bytes: Some(4096),
+                        profile: SecurityProfile::Elevated,
+                    },
+                    Some(&worker_ref),
+                )
+            }));
+        }
+
+        let mut pids = std::collections::HashSet::new();
+        for handle in handles {
+            let resp = handle.join().unwrap().unwrap();
+            assert_eq!(resp.exit_code, Some(0));
+            assert!(!resp.timed_out);
+            let pid = resp.stdout.trim().split(':').next().unwrap().to_owned();
+            pids.insert(pid);
+        }
+
+        let elapsed = started.elapsed();
+        assert!(
+            pids.len() >= 2,
+            "expected concurrent calls to fan out to parallel one-shot python processes, got pids: {pids:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(950),
+            "expected 3x 350ms python calls to execute in parallel (<950ms), took {elapsed:?}"
+        );
     }
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use pc_core::{ComputerScope, SecurityProfile, ShutdownSignal, ToolCallRecord};
 
 use crate::CliResult;
-use crate::admin_ipc::{AdminClient, AdminStatusResponse};
+use crate::admin_ipc::{AdminClient, AdminJobEntry, AdminStatusResponse};
 
 // Raw ANSI escape sequences (zero external TUI crates).
 const ALT_SCREEN_ENTER: &str = "\x1b[?1049h";
@@ -59,6 +59,7 @@ pub enum KeyAction {
     ClearLogs,
     ToggleInfo,
     ToggleHelp,
+    ToggleJobs,
     StartCommandMode,
     Quit,
 }
@@ -76,6 +77,7 @@ impl KeyAction {
             b'v' | b'V' => Some(Self::ToggleVerboseAll),
             b'x' | b'X' => Some(Self::ClearLogs),
             b'i' | b'I' => Some(Self::ToggleInfo),
+            b'j' | b'J' => Some(Self::ToggleJobs),
             b'?' => Some(Self::ToggleHelp),
             b'/' => Some(Self::StartCommandMode),
             b'\t' => Some(Self::NextConnectorTab),
@@ -180,6 +182,14 @@ pub struct DashboardView {
     pub logs: Vec<ToolCallRecord>,
     /// Lifetime count of MCP tool calls handled by the daemon.
     pub total_tool_calls: u64,
+    /// Tracked background shell jobs streamed from `/admin/jobs`.
+    pub jobs: Vec<AdminJobEntry>,
+    /// Number of currently running background jobs.
+    pub running_jobs: usize,
+    /// When `true`, displays the dedicated live Background Jobs view (`[j]` / `/jobs`).
+    pub show_jobs: bool,
+    /// Currently selected job index when scrolling inside the Jobs view.
+    pub selected_job_idx: usize,
     /// Currently selected log entry ID for keyboard expand/collapse.
     pub selected_log_id: Option<u64>,
     /// When `true`, all tool calls default to expanded verbose view.
@@ -240,6 +250,7 @@ impl DashboardView {
 
     /// Switches to the next (`+1`) or previous (`-1`) connector tab.
     pub fn cycle_connector_tab(&mut self, delta: isize) {
+        self.show_jobs = false;
         let tabs = self.connector_tabs();
         if tabs.len() <= 1 {
             self.active_connector = None;
@@ -257,6 +268,7 @@ impl DashboardView {
 
     /// Selects a connector tab by 0-based index (`0` = All, `1` = first connector, ...).
     pub fn select_connector_tab_index(&mut self, idx: usize) {
+        self.show_jobs = false;
         let tabs = self.connector_tabs();
         if let Some((name, _)) = tabs.get(idx) {
             self.active_connector = name.clone();
@@ -286,6 +298,18 @@ impl DashboardView {
 
     /// Moves keyboard/wheel selection up (toward newer entries) or down (toward older entries).
     pub fn move_selection(&mut self, delta: isize) {
+        if self.show_jobs {
+            if self.jobs.is_empty() {
+                self.selected_job_idx = 0;
+                return;
+            }
+            self.selected_job_idx = if delta < 0 {
+                self.selected_job_idx.saturating_sub(delta.unsigned_abs())
+            } else {
+                (self.selected_job_idx + delta as usize).min(self.jobs.len() - 1)
+            };
+            return;
+        }
         let visible = self.filtered_logs();
         if visible.is_empty() {
             self.selected_log_id = None;
@@ -303,8 +327,13 @@ impl DashboardView {
         self.selected_log_id = Some(visible[next_idx].id);
     }
 
-    /// Ensures `active_connector` and `selected_log_id` stay valid after refreshing logs.
+    /// Ensures `active_connector`, `selected_log_id`, and `selected_job_idx` stay valid after refreshing.
     pub fn reconcile_selection(&mut self) {
+        if self.jobs.is_empty() {
+            self.selected_job_idx = 0;
+        } else if self.selected_job_idx >= self.jobs.len() {
+            self.selected_job_idx = self.jobs.len() - 1;
+        }
         if let Some(ref active) = self.active_connector {
             if !self.logs.iter().any(|r| r.client_name.trim() == active) {
                 self.active_connector = None;
@@ -332,6 +361,8 @@ pub struct RenderedFrame {
     pub row_hitmap: Vec<(usize, u64)>,
     /// Maps `(row, col_start..=col_end)` on the connector tab bar to the 0-based tab index.
     pub tab_hitmap: Vec<(usize, usize, usize, usize)>,
+    /// Optional `(row, col_start, col_end)` click region for the dedicated `Jobs` tab.
+    pub jobs_tab_hit: Option<(usize, usize, usize)>,
     /// 1-based terminal row occupied by the bottom slash-command textbox (clickable to focus).
     pub command_bar_row: usize,
 }
@@ -353,6 +384,13 @@ impl RenderedFrame {
             .iter()
             .find(|&&(r, c0, c1, _)| r == row && col >= c0 && col <= c1)
             .map(|&(_, _, _, idx)| idx)
+    }
+
+    /// Returns `true` if the clicked 1-based `(col, row)` hits the dedicated `Jobs` tab.
+    #[must_use]
+    pub fn is_jobs_tab_at(&self, col: usize, row: usize) -> bool {
+        self.jobs_tab_hit
+            .is_some_and(|(r, c0, c1)| r == row && col >= c0 && col <= c1)
     }
 }
 
@@ -447,10 +485,11 @@ fn query_terminal_size() -> (usize, usize) {
 pub enum SlashCommand {
     Action(KeyAction),
     FilterConnector(Option<String>),
+    CancelJob(String),
     Unknown(String),
 }
 
-/// Parses a slash command string (e.g. `"/info"`, `"/filter gemini"`, `"/pair"`).
+/// Parses a slash command string (e.g. `"/info"`, `"/jobs"`, `"/cancel job_123"`, `"/filter gemini"`).
 #[must_use]
 pub fn parse_slash_command(raw: &str) -> Option<SlashCommand> {
     let trimmed = raw.trim();
@@ -465,6 +504,13 @@ pub fn parse_slash_command(raw: &str) -> Option<SlashCommand> {
     Some(match cmd.as_str() {
         "info" | "i" | "status" => SlashCommand::Action(KeyAction::ToggleInfo),
         "help" | "h" | "?" => SlashCommand::Action(KeyAction::ToggleHelp),
+        "jobs" | "j" | "bg" => SlashCommand::Action(KeyAction::ToggleJobs),
+        "cancel" => match arg {
+            Some(job_id) if !job_id.trim().is_empty() => {
+                SlashCommand::CancelJob(job_id.trim().to_string())
+            }
+            _ => SlashCommand::Unknown("cancel (usage: /cancel <job_id>)".to_string()),
+        },
         "pair" | "c" => SlashCommand::Action(KeyAction::IssuePairingCode),
         "pause" | "p" => SlashCommand::Action(KeyAction::TogglePauseWrites),
         "kill" | "k" => SlashCommand::Action(KeyAction::ToggleComputerKillSwitch),
@@ -515,6 +561,10 @@ pub fn run_tui_embedded(
         pairing_banner: initial_pairing_banner,
         logs: Vec::new(),
         total_tool_calls: 0,
+        jobs: Vec::new(),
+        running_jobs: 0,
+        show_jobs: false,
+        selected_job_idx: 0,
         selected_log_id: None,
         verbose_all: false,
         expanded_overrides: HashSet::new(),
@@ -582,6 +632,7 @@ pub fn run_tui_embedded(
                                 match parse_slash_command(&raw_cmd) {
                                     Some(SlashCommand::Action(act)) => actions.push(act),
                                     Some(SlashCommand::FilterConnector(None)) => {
+                                        view.show_jobs = false;
                                         view.active_connector = None;
                                         view.reconcile_selection();
                                         view.last_error = None;
@@ -594,6 +645,7 @@ pub fn run_tui_embedded(
                                             .filter_map(|(n, _)| n)
                                             .find(|n| n.eq_ignore_ascii_case(&target) || n.to_ascii_lowercase().contains(&target.to_ascii_lowercase()));
                                         if let Some(exact) = matched {
+                                            view.show_jobs = false;
                                             view.active_connector = Some(exact.clone());
                                             view.reconcile_selection();
                                             view.last_error = None;
@@ -602,9 +654,28 @@ pub fn run_tui_embedded(
                                             view.last_error = Some(format!("No connector matching '{target}'"));
                                         }
                                     }
+                                    Some(SlashCommand::CancelJob(job_id)) => {
+                                        match client.cancel_job(&job_id) {
+                                            Ok(msg) => {
+                                                view.last_error = None;
+                                                view.last_message = Some(if msg.trim().is_empty() {
+                                                    format!("Cancelled background job {job_id}")
+                                                } else {
+                                                    msg
+                                                });
+                                                refresh_all(&client, &mut view);
+                                                last_refresh = Instant::now();
+                                            }
+                                            Err(err) => {
+                                                view.last_error = Some(format!(
+                                                    "Cancel job '{job_id}' failed: {err}"
+                                                ));
+                                            }
+                                        }
+                                    }
                                     Some(SlashCommand::Unknown(cmd)) => {
                                         view.last_error = Some(format!(
-                                            "Unknown command '/{cmd}' (try /info, /pair, /filter, /verbose, /clear, /help)"
+                                            "Unknown command '/{cmd}' (try /jobs, /cancel <id>, /info, /pair, /filter, /verbose, /clear, /help)"
                                         ));
                                     }
                                     None => {}
@@ -647,6 +718,13 @@ pub fn run_tui_embedded(
                     KeyAction::ToggleHelp => {
                         view.show_help = !view.show_help;
                     }
+                    KeyAction::ToggleJobs => {
+                        view.show_jobs = !view.show_jobs;
+                        if view.show_jobs {
+                            refresh_all(&client, &mut view);
+                            last_refresh = Instant::now();
+                        }
+                    }
                     KeyAction::ToggleVerboseAll => {
                         view.toggle_verbose_all();
                         view.last_message = Some(if view.verbose_all {
@@ -681,10 +759,16 @@ pub fn run_tui_embedded(
                         if row == last_frame.command_bar_row {
                             view.command_mode = true;
                             view.command_input = "/".to_string();
+                        } else if last_frame.is_jobs_tab_at(col, row) {
+                            view.show_jobs = true;
+                            refresh_all(&client, &mut view);
+                            last_refresh = Instant::now();
                         } else if let Some(tab_idx) = last_frame.tab_index_at(col, row) {
                             view.select_connector_tab_index(tab_idx);
-                        } else if let Some(id) = last_frame.log_id_at_row(row) {
-                            view.toggle_log_expanded(id);
+                        } else if !view.show_jobs {
+                            if let Some(id) = last_frame.log_id_at_row(row) {
+                                view.toggle_log_expanded(id);
+                            }
                         }
                     }
                     KeyAction::ClearLogs => match client.clear_logs() {
@@ -835,8 +919,12 @@ fn refresh_all(client: &AdminClient, view: &mut DashboardView) {
     if let Ok(logs_resp) = client.logs() {
         view.total_tool_calls = logs_resp.total_calls;
         view.logs = logs_resp.logs;
-        view.reconcile_selection();
     }
+    if let Ok(jobs_resp) = client.jobs() {
+        view.running_jobs = jobs_resp.running_count;
+        view.jobs = jobs_resp.jobs;
+    }
+    view.reconcile_selection();
 }
 
 fn paint(view: &DashboardView) -> io::Result<RenderedFrame> {
@@ -898,6 +986,10 @@ fn format_duration_us(us: u64) -> String {
 }
 
 fn format_bytes_human(bytes: usize) -> String {
+    format_bytes_u64(bytes as u64)
+}
+
+fn format_bytes_u64(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
@@ -905,6 +997,57 @@ fn format_bytes_human(bytes: usize) -> String {
     } else {
         format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
     }
+}
+
+fn format_elapsed_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        let mins = secs / 60;
+        let rem = secs % 60;
+        format!("{mins}m {rem:02}s")
+    }
+}
+
+fn format_job_status_badge(status: &str, timed_out: bool) -> String {
+    let lower = status.trim().to_ascii_lowercase();
+    if lower == "running" {
+        format!("{GREEN}●{RESET} {YELLOW}{BOLD}RUNNING{RESET}")
+    } else if lower == "completed" || lower == "done" || lower == "ok" || lower == "succeeded" {
+        format!("{DIM}{GREEN}DONE{RESET}")
+    } else if timed_out || lower == "timed_out" || lower == "timeout" {
+        format!("{RED}{BOLD}TIMEOUT{RESET}")
+    } else if lower == "cancelled" || lower == "canceled" {
+        format!("{RED}{BOLD}CANCELLED{RESET}")
+    } else {
+        format!("{RED}{BOLD}FAILED{RESET}")
+    }
+}
+
+/// Wraps a string into chunks of at most `max_chars` characters without clipping.
+fn wrap_str(s: &str, max_chars: usize) -> Vec<String> {
+    let width = max_chars.max(16);
+    if s.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    for ch in s.chars() {
+        if count >= width {
+            lines.push(std::mem::take(&mut current));
+            count = 0;
+        }
+        current.push(ch);
+        count += 1;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 fn clip_str(s: &str, max_chars: usize) -> String {
@@ -1040,6 +1183,13 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
             if s.computer_paused {
                 let _ = write!(alerts, "  {BG_RED}{WHITE}{BOLD} CPU KILLED {RESET}");
             }
+            if view.running_jobs > 0 {
+                let _ = write!(
+                    alerts,
+                    "  {BG_YELLOW}{BLACK}{BOLD} Jobs ({} running) {RESET}",
+                    view.running_jobs
+                );
+            }
             push_line(
                 &mut out,
                 &mut row,
@@ -1118,23 +1268,23 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
         push_line(
             &mut out,
             &mut row,
-            &format!("  {BOLD}Commands:{RESET}   {CYAN}/info  /pair  /filter <name|all>  /verbose  /clear  /pause  /kill  /tunnel  /revoke  /quit{RESET}"),
+            &format!("  {BOLD}Commands:{RESET}   {CYAN}/jobs  /cancel <id>  /info  /pair  /filter <name|all>  /verbose  /clear  /pause  /kill  /tunnel  /revoke  /quit{RESET}"),
         );
         push_line(
             &mut out,
             &mut row,
-            &format!("  {BOLD}Keys:{RESET}       {CYAN}[/]{RESET} command box   {CYAN}[Tab / ←→ / 1-9]{RESET} connector tab   {CYAN}[Click / Enter]{RESET} expand log   {CYAN}[↑/↓]{RESET} scroll"),
+            &format!("  {BOLD}Keys:{RESET}       {CYAN}[/]{RESET} command box   {CYAN}[j]{RESET} jobs tab   {CYAN}[Tab / ←→ / 1-9]{RESET} connector tab   {CYAN}[Click / Enter]{RESET} expand log   {CYAN}[↑/↓]{RESET} scroll"),
         );
     }
 
-    // ── Pinned Per-Connector Switcher Tab Bar ───────────────────────────────
+    // ── Pinned Per-Connector Switcher Tab Bar + Live Jobs Tab ───────────────
     push_line(&mut out, &mut row, &format!("{DIM}{divider}{RESET}"));
 
     let tab_row = row;
     let mut tab_line = String::from("  ");
     let mut col_cursor: usize = 3;
     for (idx, (name, count)) in tabs.iter().enumerate() {
-        let is_active = *name == view.active_connector;
+        let is_active = !view.show_jobs && *name == view.active_connector;
         let label = name.as_deref().unwrap_or("All");
         let num_prefix = if idx < 9 {
             format!("{}:", idx + 1)
@@ -1155,7 +1305,30 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
         }
         col_cursor += plain_len + 1;
     }
-    let mode_tag = if view.verbose_all {
+
+    let jobs_plain = if view.running_jobs > 0 {
+        format!(" j:Jobs ({} running) ", view.running_jobs)
+    } else if !view.jobs.is_empty() {
+        format!(" j:Jobs ({}) ", view.jobs.len())
+    } else {
+        " j:Jobs ".to_string()
+    };
+    let jobs_plain_len = jobs_plain.chars().count();
+    let jobs_col_start = col_cursor;
+    let jobs_col_end = col_cursor + jobs_plain_len.saturating_sub(1);
+    let jobs_tab_hit = Some((tab_row, jobs_col_start, jobs_col_end));
+    if view.show_jobs {
+        let color = if view.running_jobs > 0 { YELLOW } else { GREEN };
+        let _ = write!(tab_line, "{BG_DARK}{color}{BOLD}{jobs_plain}{RESET} ");
+    } else if view.running_jobs > 0 {
+        let _ = write!(tab_line, "{YELLOW}{BOLD}{jobs_plain}{RESET} ");
+    } else {
+        let _ = write!(tab_line, "{DIM}{jobs_plain}{RESET} ");
+    }
+
+    let mode_tag = if view.show_jobs {
+        format!("  {DIM}/cancel <job_id>{RESET}")
+    } else if view.verbose_all {
         format!("  {BG_YELLOW}{BLACK}{BOLD} VERBOSE {RESET}")
     } else {
         format!("  {DIM}compact{RESET}")
@@ -1164,12 +1337,134 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
     push_line(&mut out, &mut row, &tab_line);
     push_line(&mut out, &mut row, "");
 
-    // ── Bounded Dynamic-Height Live Logs Viewport (never scrolls header off!) ─
+    // ── Bounded Dynamic-Height Live Viewport (never scrolls header off!) ────
     let bottom_chrome_rows = 2
         + usize::from(view.pairing_banner.is_some())
         + usize::from(view.last_error.is_some() || view.last_message.is_some());
     let viewport_end_row = term_rows.saturating_sub(bottom_chrome_rows).max(row + 3);
 
+    if view.show_jobs {
+        if view.jobs.is_empty() {
+            push_line(
+                &mut out,
+                &mut row,
+                &format!("     {DIM}No background jobs tracked yet.{RESET}"),
+            );
+            push_line(
+                &mut out,
+                &mut row,
+                &format!(
+                    "     {DIM}Agent background commands (shell_run with background: true) will appear here automatically in real time.{RESET}"
+                ),
+            );
+            push_line(
+                &mut out,
+                &mut row,
+                &format!(
+                    "     {DIM}Use /cancel <job_id> to stop a running job, or press [j] to return to live MCP tool logs.{RESET}"
+                ),
+            );
+        } else {
+            let start_idx = view.selected_job_idx.saturating_sub(1);
+            for (offset, job) in view.jobs[start_idx..].iter().enumerate() {
+                if row >= viewport_end_row {
+                    break;
+                }
+                let abs_idx = start_idx + offset;
+                let is_selected = abs_idx == view.selected_job_idx;
+                let row_bg = if is_selected { BG_DARK } else { "" };
+                let sel_bar = if is_selected {
+                    format!("{CYAN}{BOLD}▎{RESET}")
+                } else {
+                    " ".to_string()
+                };
+                let badge = format_job_status_badge(&job.status, job.timed_out);
+                let pid_label = match job.pid {
+                    Some(pid) => format!("pid={pid}"),
+                    None => "pid=-".to_string(),
+                };
+                let exit_label = match job.exit_code {
+                    Some(code) => format!("  exit={code}"),
+                    None => String::new(),
+                };
+                let elapsed = format_elapsed_ms(job.elapsed_ms);
+                let out_sz = format_bytes_u64(job.stdout_bytes);
+                let err_sz = format_bytes_u64(job.stderr_bytes);
+
+                push_line(
+                    &mut out,
+                    &mut row,
+                    &format!(
+                        "{sel_bar}{row_bg} {badge}{row_bg}  {WHITE}{BOLD}{}{RESET}{row_bg}  {CYAN}{}{RESET}{row_bg}  {DIM}{pid_label}{exit_label}  {elapsed}  stdout={out_sz}  stderr={err_sz}{RESET}",
+                        job.job_id,
+                        job.workspace,
+                    ),
+                );
+
+                // Full command_preview wrapped cleanly across lines without clipping.
+                let cmd_text = if job.command_preview.trim().is_empty() {
+                    job.program.as_str()
+                } else {
+                    job.command_preview.as_str()
+                };
+                for (c_idx, chunk) in wrap_str(cmd_text, detail_max_chars).iter().enumerate() {
+                    if row >= viewport_end_row {
+                        break;
+                    }
+                    let branch = if c_idx == 0 { "├─" } else { "│ " };
+                    let prefix = if c_idx == 0 {
+                        format!("{BLUE}cmd:{RESET}    ")
+                    } else {
+                        "        ".to_string()
+                    };
+                    push_line(
+                        &mut out,
+                        &mut row,
+                        &format!("     {DIM}{branch}{RESET} {prefix}{WHITE}{chunk}{RESET}"),
+                    );
+                }
+
+                // Live output_tail (last several lines indented cleanly like the log tree).
+                let tail_trimmed = job.output_tail.trim_end();
+                if tail_trimmed.is_empty() {
+                    if row < viewport_end_row {
+                        push_line(
+                            &mut out,
+                            &mut row,
+                            &format!("     {DIM}└─ out:    (no output yet){RESET}"),
+                        );
+                    }
+                } else {
+                    let all_tail_lines: Vec<&str> = tail_trimmed.lines().collect();
+                    let tail_slice = &all_tail_lines[all_tail_lines.len().saturating_sub(6)..];
+                    let mut rendered_tail_line = 0usize;
+                    for raw_line in tail_slice {
+                        for chunk in wrap_str(raw_line, detail_max_chars) {
+                            if row >= viewport_end_row {
+                                break;
+                            }
+                            let branch = if rendered_tail_line == 0 { "└─" } else { "  " };
+                            let prefix = if rendered_tail_line == 0 {
+                                format!("{GREEN}out:{RESET}    ")
+                            } else {
+                                "        ".to_string()
+                            };
+                            push_line(
+                                &mut out,
+                                &mut row,
+                                &format!("     {DIM}{branch}{RESET} {prefix}{chunk}{RESET}"),
+                            );
+                            rendered_tail_line += 1;
+                        }
+                    }
+                }
+
+                if row < viewport_end_row {
+                    push_line(&mut out, &mut row, "");
+                }
+            }
+        }
+    } else {
     let visible_logs = view.filtered_logs();
     if visible_logs.is_empty() {
         push_line(
@@ -1180,7 +1475,7 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
         push_line(
             &mut out,
             &mut row,
-            &format!("     {DIM}Type /info, /pair, /filter <connector>, /verbose or press [?] for shortcuts{RESET}"),
+            &format!("     {DIM}Type /jobs, /info, /pair, /filter <connector>, /verbose or press [?] for shortcuts{RESET}"),
         );
     } else {
         let sel_idx = view
@@ -1308,6 +1603,7 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
             }
         }
     }
+    }
 
     // Pad remaining viewport rows so the Codex command textbox stays pinned at the bottom!
     while row < viewport_end_row {
@@ -1337,7 +1633,7 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
         )
     } else {
         format!(
-            "{CYAN}{BOLD}>{RESET}{BG_DARK} {DIM}Type /info, /pair, /filter <connector>, /verbose, /clear, /help...{RESET}"
+            "{CYAN}{BOLD}>{RESET}{BG_DARK} {DIM}Type /info, /jobs, /cancel <id>, /pair, /filter <connector>, /verbose, /help...{RESET}"
         )
     };
     push_line(
@@ -1350,7 +1646,7 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
         &mut out,
         &mut row,
         &format!(
-            "  {DIM}? shortcuts  [/] command  [Tab/1-9] connector  [c] pair  [i] info  [v] verbose  [x] clear  [q] quit{RESET}"
+            "  {DIM}? shortcuts  [/] command  [j] jobs  [Tab/1-9] connector  [c] pair  [i] info  [v] verbose  [x] clear  [q] quit{RESET}"
         ),
     );
 
@@ -1358,6 +1654,7 @@ pub fn render_dashboard_with_hitmap(view: &DashboardView) -> RenderedFrame {
         content: out,
         row_hitmap: hitmap,
         tab_hitmap,
+        jobs_tab_hit,
         command_bar_row,
     }
 }
@@ -1394,6 +1691,10 @@ mod tests {
             pairing_banner: None,
             logs: Vec::new(),
             total_tool_calls: 0,
+            jobs: Vec::new(),
+            running_jobs: 0,
+            show_jobs: false,
+            selected_job_idx: 0,
             selected_log_id: None,
             verbose_all: false,
             expanded_overrides: HashSet::new(),
@@ -1533,5 +1834,64 @@ mod tests {
         let with_info = render_dashboard(&view);
         assert!(with_info.contains("http://127.0.0.1:8787/mcp"));
         assert!(with_info.contains("ACTIVE"));
+    }
+
+    #[test]
+    fn parses_jobs_and_cancel_slash_commands() {
+        assert_eq!(KeyAction::from_byte(b'j'), Some(KeyAction::ToggleJobs));
+        assert_eq!(KeyAction::from_byte(b'J'), Some(KeyAction::ToggleJobs));
+        assert_eq!(
+            parse_slash_command("/jobs"),
+            Some(SlashCommand::Action(KeyAction::ToggleJobs))
+        );
+        assert_eq!(
+            parse_slash_command("/cancel job_123"),
+            Some(SlashCommand::CancelJob("job_123".to_string()))
+        );
+        assert!(matches!(
+            parse_slash_command("/cancel"),
+            Some(SlashCommand::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn renders_running_background_job_with_output_tail_and_empty_state() {
+        let mut view = base_view();
+        view.show_jobs = true;
+
+        let empty_frame = render_dashboard_with_hitmap(&view);
+        assert!(empty_frame.jobs_tab_hit.is_some());
+        assert!(empty_frame.content.contains("shell_run"));
+        assert!(empty_frame.content.contains("background: true"));
+
+        view.running_jobs = 1;
+        view.jobs = vec![AdminJobEntry {
+            job_id: "job_123".to_string(),
+            workspace: "home".to_string(),
+            program: "bash".to_string(),
+            command_preview: "cargo build --release --workspace".to_string(),
+            pid: Some(4242),
+            status: "running".to_string(),
+            exit_code: None,
+            timed_out: false,
+            started_at: "2026-12-14T16:00:00Z".to_string(),
+            elapsed_ms: 14_200,
+            stdout_bytes: 2048,
+            stderr_bytes: 128,
+            output_tail: "Compiling pc-core v1.2.0\nCompiling pc-cli v1.2.0".to_string(),
+        }];
+
+        let frame = render_dashboard_with_hitmap(&view);
+        assert!(frame.content.contains("Jobs (1 running)"));
+        assert!(frame.content.contains("RUNNING"));
+        assert!(frame.content.contains("job_123"));
+        assert!(frame.content.contains("home"));
+        assert!(frame.content.contains("pid=4242"));
+        assert!(frame.content.contains("14.2s"));
+        assert!(frame.content.contains("2.0 KiB"));
+        assert!(frame.content.contains("128 B"));
+        assert!(frame.content.contains("cargo build --release --workspace"));
+        assert!(frame.content.contains("Compiling pc-core v1.2.0"));
+        assert!(frame.content.contains("Compiling pc-cli v1.2.0"));
     }
 }

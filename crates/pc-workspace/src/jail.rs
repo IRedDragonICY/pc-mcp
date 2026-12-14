@@ -15,7 +15,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 use pc_core::{MountMode, PcError, WorkspaceMount};
 
@@ -27,6 +28,32 @@ pub use crate::IndexedFile;
 
 /// Maximum number of directories registered on a per-workspace `InotifyWatcher`.
 const MAX_INOTIFY_WATCHED_DIRS: usize = 512;
+
+/// Hard cap on the number of files collected during a workspace index walk.
+pub(crate) const MAX_INDEXED_FILES: usize = 150_000;
+
+/// Massive generated or VCS directories skipped by default during workspace walks.
+const DEFAULT_SKIP_DIRS: &[&str] = &[
+    "out",
+    "target",
+    "node_modules",
+    ".git",
+    ".repo",
+    ".ccache",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    ".next",
+    ".cache",
+    "bazel-out",
+    "bazel-bin",
+];
+
+#[inline]
+fn is_default_skip_dir(name: &str) -> bool {
+    DEFAULT_SKIP_DIRS.contains(&name)
+}
 
 /// A single mounted workspace confined by a cached `Arc<SafeDir>` handle.
 #[derive(Debug)]
@@ -74,6 +101,7 @@ struct CachedWorkspaceIndex {
     root_mtime: Option<SystemTime>,
     files: Arc<Vec<IndexedFile>>,
     inotify: Option<InotifyWatcher>,
+    dirty: AtomicBool,
 }
 
 /// Multi-mount capability-confined workspace jail.
@@ -82,6 +110,7 @@ pub struct WorkspaceJail {
     mounts: BTreeMap<String, MountedWorkspace>,
     content_cache: ContentCache,
     file_indexes: RwLock<HashMap<String, CachedWorkspaceIndex>>,
+    index_build_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl WorkspaceJail {
@@ -146,6 +175,7 @@ impl WorkspaceJail {
             mounts: map,
             content_cache: ContentCache::new(),
             file_indexes: RwLock::new(HashMap::new()),
+            index_build_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -170,19 +200,53 @@ impl WorkspaceJail {
     /// Returns the cached [`IndexedFile`] list for `workspace` in O(1) when neither its
     /// `InotifyWatcher` nor the root directory `mtime` observed changes; otherwise re-walks
     /// using `simd_metal::read_dir_fast`, `GitIgnoreMatcher`, and `SecretGuard`.
+    ///
+    /// Uses a per-workspace singleflight lock so concurrent cache misses build the index once.
     pub fn get_or_build_file_index(&self, workspace: &str) -> Result<Arc<Vec<IndexedFile>>, PcError> {
         let mount = self.resolve_mount(Some(workspace))?;
         let root = &mount.root_path;
         let current_mtime = dir_mtime(root);
 
+        {
+            let guard = self.file_indexes.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&mount.alias) {
+                let watcher_dirty = cached.dirty.load(Ordering::Acquire)
+                    || cached
+                        .inotify
+                        .as_ref()
+                        .is_some_and(InotifyWatcher::drain_has_events);
+                if watcher_dirty {
+                    cached.dirty.store(true, Ordering::Release);
+                } else if cached.root_mtime == current_mtime {
+                    return Ok(Arc::clone(&cached.files));
+                }
+            }
+        }
+
+        // Singleflight per-workspace build lock so only one thread walks on a cache miss.
+        let build_lock = {
+            let mut locks = self
+                .index_build_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                locks
+                    .entry(mount.alias.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _build_guard = build_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let current_mtime = dir_mtime(root);
         let mut events_fired = false;
         {
             let guard = self.file_indexes.read().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.get(&mount.alias) {
-                let watcher_dirty = cached
-                    .inotify
-                    .as_ref()
-                    .is_some_and(InotifyWatcher::drain_has_events);
+                let watcher_dirty = cached.dirty.load(Ordering::Acquire)
+                    || cached
+                        .inotify
+                        .as_ref()
+                        .is_some_and(InotifyWatcher::drain_has_events);
                 if !watcher_dirty && cached.root_mtime == current_mtime {
                     return Ok(Arc::clone(&cached.files));
                 }
@@ -204,6 +268,7 @@ impl WorkspaceJail {
                 root_mtime: current_mtime,
                 files: Arc::clone(&files),
                 inotify: watcher,
+                dirty: AtomicBool::new(false),
             },
         );
         Ok(files)
@@ -213,6 +278,21 @@ impl WorkspaceJail {
     pub fn invalidate_file_index(&self, workspace: &str) {
         self.file_indexes.write().unwrap_or_else(|e| e.into_inner()).remove(workspace);
         self.content_cache.invalidate_workspace(workspace);
+    }
+
+    /// Invalidates only the cached content (and workspace trigram index) for a single modified
+    /// file without wiping the workspace's `file_indexes` entry.
+    pub fn invalidate_file_content(&self, workspace: &str, rel_path: &str) {
+        self.content_cache.invalidate_file(workspace, rel_path);
+    }
+
+    /// Returns `true` if `workspace` currently has a cached full-workspace file index.
+    #[cfg(test)]
+    pub(crate) fn has_cached_file_index(&self, workspace: &str) -> bool {
+        self.file_indexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(workspace)
     }
 
     /// Iterates over all mounted workspaces in deterministic alias order.
@@ -603,8 +683,10 @@ impl WorkspaceJail {
 
         reject_symlinks_along_path(&mount.dir, &rel, true)?;
 
+        let mut existed = false;
         match mount.dir.symlink_metadata(&rel) {
             Ok(meta) => {
+                existed = true;
                 if meta.is_symlink() {
                     return Err(PcError::Forbidden(format!(
                         "symlinks are forbidden: {}",
@@ -648,7 +730,11 @@ impl WorkspaceJail {
             .write_atomic(&rel, &tmp_rel, contents)
             .map_err(|e| map_io_error(e, &rel))?;
 
-        self.invalidate_file_index(&mount.alias);
+        if existed {
+            self.invalidate_file_content(&mount.alias, &Self::format_rel_path(&rel));
+        } else {
+            self.invalidate_file_index(&mount.alias);
+        }
         Ok((mount.alias.clone(), rel))
     }
 
@@ -781,7 +867,8 @@ impl WorkspaceJail {
 }
 
 /// Walks `root` using `simd_metal::read_dir_fast`, filtering hidden entries, symlinks,
-/// `.gitignore` rules via [`GitIgnoreMatcher`], and secret paths via [`SecretGuard`].
+/// default heavy directories (`DEFAULT_SKIP_DIRS`), `.gitignore` rules via [`GitIgnoreMatcher`],
+/// and secret paths via [`SecretGuard`], enforcing [`MAX_INDEXED_FILES`].
 ///
 /// Entries are pre-sorted by `mtime_nanos` DESCENDING (tie-broken by `rel_display` ASC)
 /// so callers such as `fs_glob` can iterate directly in mtime-descending order without re-sorting.
@@ -791,24 +878,42 @@ pub(crate) fn walk_workspace_files(
     root: &Path,
     watcher: Option<&InotifyWatcher>,
 ) -> Vec<IndexedFile> {
+    walk_workspace_files_with_cap(root, watcher, MAX_INDEXED_FILES)
+}
+
+pub(crate) fn walk_workspace_files_with_cap(
+    root: &Path,
+    watcher: Option<&InotifyWatcher>,
+    max_files: usize,
+) -> Vec<IndexedFile> {
     let mut watched_dirs = 0usize;
     if let Some(w) = watcher {
         let _ = w.watch_dir(root);
         watched_dirs += 1;
     }
 
+    if max_files == 0 {
+        return Vec::new();
+    }
+
     let gitignore = GitIgnoreMatcher::from_root(root);
     let secret_guard = SecretGuard::default();
 
-    let mut files = Vec::with_capacity(256);
+    let mut files = Vec::with_capacity(256.min(max_files));
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
 
-    while let Some((dir_abs, dir_rel)) = stack.pop() {
+    'walk: while let Some((dir_abs, dir_rel)) = stack.pop() {
         let Ok(entries) = read_dir_fast(&dir_abs) else {
             continue;
         };
         for entry in entries {
+            if files.len() >= max_files {
+                break 'walk;
+            }
             if entry.is_symlink || entry.name.starts_with('.') {
+                continue;
+            }
+            if entry.is_dir && is_default_skip_dir(&entry.name) {
                 continue;
             }
             let rel_display = if dir_rel.is_empty() {
@@ -834,18 +939,7 @@ pub(crate) fn walk_workspace_files(
                 }
                 stack.push((abs_path, rel_display));
             } else if entry.is_file {
-                let (size, mtime_nanos) = std::fs::symlink_metadata(&abs_path)
-                    .ok()
-                    .map(|m| {
-                        let mt = m
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        (m.len(), mt)
-                    })
-                    .unwrap_or((0, 0));
+                let (size, mtime_nanos) = stat_size_and_mtime_nanos(&abs_path);
                 files.push(IndexedFile {
                     rel_path,
                     rel_display,
@@ -863,6 +957,132 @@ pub(crate) fn walk_workspace_files(
             .then_with(|| a.rel_display.cmp(&b.rel_display))
     });
     files
+}
+
+/// Walks ONLY `subpath_abs` beneath `root` (using `read_dir_fast`, `GitIgnoreMatcher::from_root`,
+/// `SecretGuard`, and `max_files` cap), skipping default heavy directories ONLY when they are
+/// nested beneath `subpath_abs` (not blocking when the caller explicitly targeted e.g. `out/...`).
+///
+/// If `subpath_abs` is a single regular file, returns a 1-element list (unless blocked by
+/// `SecretGuard` or symlink). Entries are sorted by `mtime_nanos` DESC, then `rel_display` ASC.
+pub(crate) fn walk_subpath_files(
+    root: &Path,
+    subpath_abs: &Path,
+    subpath_rel: &str,
+    max_files: usize,
+) -> Vec<IndexedFile> {
+    if max_files == 0 {
+        return Vec::new();
+    }
+
+    let trimmed_rel = subpath_rel.trim_matches('/');
+    let start_rel = if trimmed_rel.is_empty() || trimmed_rel == "." {
+        String::new()
+    } else {
+        trimmed_rel.to_string()
+    };
+
+    let secret_guard = SecretGuard::default();
+
+    let Ok(meta) = std::fs::symlink_metadata(subpath_abs) else {
+        return Vec::new();
+    };
+    if meta.is_symlink() {
+        return Vec::new();
+    }
+    if meta.is_file() {
+        let rel_path = PathBuf::from(&start_rel);
+        if secret_guard.is_path_blocked(&rel_path, Some(subpath_abs)) {
+            return Vec::new();
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return vec![IndexedFile {
+            rel_path,
+            rel_display: start_rel,
+            abs_path: subpath_abs.to_path_buf(),
+            size: meta.len(),
+            mtime_nanos,
+        }];
+    }
+    if !meta.is_dir() {
+        return Vec::new();
+    }
+
+    let gitignore = GitIgnoreMatcher::from_root(root);
+
+    let mut files = Vec::with_capacity(64.min(max_files));
+    let mut stack: Vec<(PathBuf, String)> = vec![(subpath_abs.to_path_buf(), start_rel)];
+
+    'walk: while let Some((dir_abs, dir_rel)) = stack.pop() {
+        let Ok(entries) = read_dir_fast(&dir_abs) else {
+            continue;
+        };
+        for entry in entries {
+            if files.len() >= max_files {
+                break 'walk;
+            }
+            if entry.is_symlink || entry.name.starts_with('.') {
+                continue;
+            }
+            // Skip default heavy dirs only when nested beneath `subpath_abs`.
+            if entry.is_dir && is_default_skip_dir(&entry.name) {
+                continue;
+            }
+            let rel_display = if dir_rel.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{dir_rel}/{}", entry.name)
+            };
+            if gitignore.is_ignored(&rel_display, entry.is_dir) {
+                continue;
+            }
+            let rel_path = PathBuf::from(&rel_display);
+            let abs_path = dir_abs.join(&entry.name);
+            if secret_guard.is_path_blocked(&rel_path, Some(&abs_path)) {
+                continue;
+            }
+
+            if entry.is_dir {
+                stack.push((abs_path, rel_display));
+            } else if entry.is_file {
+                let (size, mtime_nanos) = stat_size_and_mtime_nanos(&abs_path);
+                files.push(IndexedFile {
+                    rel_path,
+                    rel_display,
+                    abs_path,
+                    size,
+                    mtime_nanos,
+                });
+            }
+        }
+    }
+
+    files.sort_by(|a, b| {
+        b.mtime_nanos
+            .cmp(&a.mtime_nanos)
+            .then_with(|| a.rel_display.cmp(&b.rel_display))
+    });
+    files
+}
+
+fn stat_size_and_mtime_nanos(path: &Path) -> (u64, u128) {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), mt)
+        })
+        .unwrap_or((0, 0))
 }
 
 fn dir_mtime(path: &Path) -> Option<SystemTime> {
@@ -1095,5 +1315,104 @@ mod tests {
             assert_eq!(files[0].rel_display, "a_new.txt");
             assert_eq!(files[1].rel_display, "z_old.txt");
         }
+    }
+
+    #[test]
+    fn singleflight_file_index_build_shares_arc_across_concurrent_threads() {
+        use std::sync::Barrier;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        for i in 0..20 {
+            std::fs::write(tmp.path().join(format!("src/file_{i}.rs")), b"fn f() {}\n").unwrap();
+        }
+
+        let jail = Arc::new(make_jail(tmp.path(), MountMode::ReadWrite));
+        let threads = 10usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let j = Arc::clone(&jail);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                j.get_or_build_file_index("main").unwrap()
+            }));
+        }
+
+        let results: Vec<Arc<Vec<IndexedFile>>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.len(), threads);
+        assert_eq!(results[0].len(), 20);
+        for other in &results[1..] {
+            assert!(
+                Arc::ptr_eq(&results[0], other),
+                "concurrent cache misses should share the singleflight-built Arc"
+            );
+        }
+    }
+
+    #[test]
+    fn walk_workspace_files_skips_default_heavy_dirs_and_enforces_cap() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/keep.rs"), b"ok").unwrap();
+
+        for heavy in DEFAULT_SKIP_DIRS {
+            let dir = tmp.path().join(heavy);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("ignored.txt"), b"skip").unwrap();
+        }
+
+        let files = walk_workspace_files(tmp.path(), None);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_display, "src/keep.rs");
+
+        for i in 0..12 {
+            std::fs::write(tmp.path().join(format!("src/extra_{i}.rs")), b"x").unwrap();
+        }
+        let capped = walk_workspace_files_with_cap(tmp.path(), None, 5);
+        assert_eq!(capped.len(), 5);
+    }
+
+    #[test]
+    fn walk_subpath_files_allows_explicit_heavy_target_but_skips_nested_heavy_dirs() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("out/sub")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("out/target")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("out/node_modules")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+
+        std::fs::write(tmp.path().join("out/sub/artifact.txt"), b"ok").unwrap();
+        std::fs::write(tmp.path().join("out/target/nested.txt"), b"skip").unwrap();
+        std::fs::write(tmp.path().join("out/node_modules/pkg.js"), b"skip").unwrap();
+        std::fs::write(tmp.path().join("src/other.rs"), b"other").unwrap();
+
+        let files = walk_subpath_files(tmp.path(), &tmp.path().join("out"), "out", MAX_INDEXED_FILES);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_display, "out/sub/artifact.txt");
+    }
+
+    #[test]
+    fn write_atomic_existing_file_preserves_cached_index_while_create_invalidates() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("existing.txt"), b"v1").unwrap();
+
+        let jail = make_jail(tmp.path(), MountMode::ReadWrite);
+        let _ = jail.get_or_build_file_index("main").unwrap();
+        assert!(jail.has_cached_file_index("main"));
+
+        jail.write_atomic(Some("main"), "existing.txt", b"v2").unwrap();
+        assert!(
+            jail.has_cached_file_index("main"),
+            "modifying an existing file must not wipe file_indexes"
+        );
+
+        jail.write_atomic(Some("main"), "brand_new.txt", b"new").unwrap();
+        assert!(
+            !jail.has_cached_file_index("main"),
+            "creating a new file must invalidate file_indexes"
+        );
     }
 }

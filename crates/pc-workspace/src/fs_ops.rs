@@ -3,7 +3,6 @@
 //! Read-only workspace inspection operations: `workspace_info`, `fs_list`, `fs_read`,
 //! `fs_read_batch` (max-min fair byte budgeting), and `fs_outline`.
 
-use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -200,14 +199,6 @@ struct RawListEntry {
     abs_path: PathBuf,
 }
 
-struct IndexedListEntry<'a> {
-    path: &'a str,
-    name: &'a str,
-    is_dir: bool,
-    size_bytes: u64,
-    mtime_nanos: u128,
-}
-
 /// Returns metadata for all configured workspace mounts and current write-pause status.
 #[must_use]
 pub fn workspace_info(jail: &WorkspaceJail, writes_paused: bool) -> WorkspaceInfoResponse {
@@ -267,145 +258,12 @@ pub fn fs_list(
         start_root_display.as_str()
     };
 
-    // Fast path: serve directly from the in-memory FileIndex (zero readdir, zero stat)
-    // when hidden files are not requested.
-    if !req.include_hidden {
-        let indexed_files = jail.get_or_build_file_index(mount.alias())?;
-        let prefix_len = if rel_prefix.is_empty() {
-            0
-        } else {
-            rel_prefix.len() + 1
-        };
-
-        let mut indexed_entries: Vec<IndexedListEntry<'_>> =
-            Vec::with_capacity(indexed_files.len().min(256));
-        let mut seen_dirs: HashSet<&str> = HashSet::with_capacity(64);
-        let mut scan_truncated = false;
-
-        for entry in indexed_files.iter() {
-            if indexed_entries.len() >= MAX_LIST_SCAN {
-                scan_truncated = true;
-                break;
-            }
-
-            let sub = if rel_prefix.is_empty() {
-                entry.rel_display.as_str()
-            } else if entry.rel_display.len() > prefix_len
-                && entry.rel_display.starts_with(rel_prefix)
-                && entry.rel_display.as_bytes().get(rel_prefix.len()) == Some(&b'/')
-            {
-                &entry.rel_display[prefix_len..]
-            } else {
-                continue;
-            };
-
-            if secrets.is_path_blocked(Path::new(&entry.rel_display), Some(&entry.abs_path)) {
-                continue;
-            }
-
-            let mut depth = 1usize;
-            let mut scan_pos = 0usize;
-            while let Some(rel_slash) = sub[scan_pos..].find('/') {
-                let slash_in_sub = scan_pos + rel_slash;
-                if depth <= max_depth {
-                    let dir_path = &entry.rel_display[..prefix_len + slash_in_sub];
-                    if seen_dirs.insert(dir_path)
-                        && !secrets.is_path_blocked(Path::new(dir_path), None)
-                    {
-                        if indexed_entries.len() >= MAX_LIST_SCAN {
-                            scan_truncated = true;
-                            break;
-                        }
-                        let dir_name = &sub[scan_pos..slash_in_sub];
-                        indexed_entries.push(IndexedListEntry {
-                            path: dir_path,
-                            name: dir_name,
-                            is_dir: true,
-                            size_bytes: 0,
-                            mtime_nanos: 0,
-                        });
-                    }
-                }
-                depth += 1;
-                scan_pos = slash_in_sub + 1;
-                if depth > max_depth {
-                    break;
-                }
-            }
-
-            if scan_truncated {
-                break;
-            }
-
-            if depth <= max_depth {
-                if indexed_entries.len() >= MAX_LIST_SCAN {
-                    scan_truncated = true;
-                    break;
-                }
-                let file_name = &sub[scan_pos..];
-                indexed_entries.push(IndexedListEntry {
-                    path: entry.rel_display.as_str(),
-                    name: file_name,
-                    is_dir: false,
-                    size_bytes: entry.size,
-                    mtime_nanos: entry.mtime_nanos,
-                });
-            }
-        }
-
-        if !indexed_entries.is_empty() {
-            let total_matched = indexed_entries.len();
-            let slice_start = offset.min(total_matched);
-            let slice_end = slice_start.saturating_add(limit).min(total_matched);
-            let has_more = slice_end < total_matched || scan_truncated;
-            let next_cursor = if slice_end < total_matched {
-                Some(slice_end.to_string())
-            } else {
-                None
-            };
-
-            if slice_start < slice_end {
-                if slice_end < total_matched {
-                    indexed_entries
-                        .select_nth_unstable_by(slice_end - 1, |a, b| a.path.cmp(b.path));
-                    indexed_entries[..slice_end].sort_unstable_by(|a, b| a.path.cmp(b.path));
-                } else {
-                    indexed_entries.sort_unstable_by(|a, b| a.path.cmp(b.path));
-                }
-            }
-
-            let entries = indexed_entries
-                .into_iter()
-                .skip(slice_start)
-                .take(slice_end.saturating_sub(slice_start))
-                .map(|item| FsListEntry {
-                    path: item.path.to_string(),
-                    name: item.name.to_string(),
-                    kind: if item.is_dir {
-                        "dir".to_string()
-                    } else {
-                        "file".to_string()
-                    },
-                    size_bytes: item.size_bytes,
-                    modified_at: mtime_nanos_to_rfc3339(item.mtime_nanos),
-                })
-                .collect();
-
-            return Ok(FsListResponse {
-                workspace: mount.alias().to_string(),
-                root: start_root_display,
-                entries,
-                total_matched,
-                truncated: has_more,
-                next_cursor,
-            });
-        }
-    }
-
+    let gitignore = crate::glob::GitIgnoreMatcher::from_root(mount.root_path());
     let mut collected: Vec<RawListEntry> = Vec::with_capacity(64);
     let mut scan_truncated = false;
     collect_dir_entries(
         secrets,
+        &gitignore,
         &start_rel,
         rel_prefix,
         &start_abs,
@@ -479,6 +337,7 @@ pub fn fs_list(
 #[allow(clippy::too_many_arguments)]
 fn collect_dir_entries(
     secrets: &SecretGuard,
+    gitignore: &crate::glob::GitIgnoreMatcher,
     rel_dir: &Path,
     rel_prefix: &str,
     dir_abs: &Path,
@@ -514,6 +373,15 @@ fn collect_dir_entries(
             continue;
         }
 
+        let path_display = if rel_prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{rel_prefix}/{}", entry.name)
+        };
+        if gitignore.is_ignored(&path_display, entry.is_dir) {
+            continue;
+        }
+
         let child_rel = if rel_prefix.is_empty() {
             PathBuf::from(&entry.name)
         } else {
@@ -525,11 +393,6 @@ fn collect_dir_entries(
         }
 
         let is_dir = entry.is_dir;
-        let path_display = if rel_prefix.is_empty() {
-            entry.name.clone()
-        } else {
-            format!("{rel_prefix}/{}", entry.name)
-        };
         if is_dir && depth < max_depth {
             subdirs.push((child_rel, path_display.clone(), child_abs.clone()));
         }
@@ -549,6 +412,7 @@ fn collect_dir_entries(
         }
         collect_dir_entries(
             secrets,
+            gitignore,
             &child_rel,
             &child_prefix,
             &child_abs,
@@ -1203,14 +1067,6 @@ fn trim_sig(line: &str) -> String {
     }
 }
 
-fn mtime_nanos_to_rfc3339(mtime_nanos: u128) -> Option<String> {
-    if mtime_nanos == 0 {
-        return None;
-    }
-    let secs = i64::try_from(mtime_nanos / 1_000_000_000).ok()?;
-    Some(epoch_secs_to_rfc3339(secs))
-}
-
 fn system_time_to_rfc3339(time: std::time::SystemTime) -> String {
     let secs = match time.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).unwrap_or(0),
@@ -1388,5 +1244,45 @@ mod tests {
         assert_eq!(md.symbols.len(), 2);
         assert_eq!(md.symbols[0].name, "Title");
         assert_eq!(md.symbols[1].name, "Section Two");
+    }
+
+    #[test]
+    fn fs_list_does_not_build_full_workspace_index_and_respects_gitignore() {
+        let (tmp, jail, secrets) = setup_workspace();
+        std::fs::write(tmp.path().join(".gitignore"), "ignored_dir/\n").unwrap();
+        std::fs::create_dir_all(tmp.path().join("ignored_dir")).unwrap();
+        std::fs::write(tmp.path().join("ignored_dir/skip.rs"), "fn skip() {}\n").unwrap();
+
+        let root_resp = fs_list(
+            &jail,
+            &secrets,
+            FsListRequest {
+                include_hidden: false,
+                max_depth: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            !jail.has_cached_file_index("repo"),
+            "fs_list must never trigger a full-workspace file index build"
+        );
+        assert!(root_resp.entries.iter().all(|e| !e.path.starts_with("ignored_dir")));
+        assert!(root_resp.entries.iter().any(|e| e.path == "src/lib.rs"));
+
+        let sub_resp = fs_list(
+            &jail,
+            &secrets,
+            FsListRequest {
+                path: Some("src".to_string()),
+                include_hidden: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!jail.has_cached_file_index("repo"));
+        assert_eq!(sub_resp.entries.len(), 1);
+        assert_eq!(sub_resp.entries[0].path, "src/lib.rs");
     }
 }

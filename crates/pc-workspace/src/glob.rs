@@ -735,13 +735,22 @@ pub fn run_glob_indexed(
 
     let subpath_prefix = has_subpath.then(|| WorkspaceJail::format_rel_path(&rel_subpath));
 
-    // Fast path: match directly against the in-memory FileIndex (zero readdir, zero stat).
-    // `FileIndex` is pre-sorted by `mtime_nanos` descending, so `sort_by_mtime` streams
-    // directly with early exit once `max_results` is reached.
+    // Fast path: when a specific subpath is targeted, walk only that subpath directly
+    // instead of triggering a full-workspace root index build. Otherwise match against
+    // the in-memory FileIndex (pre-sorted by `mtime_nanos` descending).
     if !req.include_hidden {
+        let subpath_files;
         let index_arc;
         let jail_arc;
-        let indexed_files: &[crate::IndexedFile] = if let Some(file_index) = index {
+        let indexed_files: &[crate::IndexedFile] = if let Some(ref prefix) = subpath_prefix {
+            subpath_files = crate::jail::walk_subpath_files(
+                &mount_root,
+                &search_root,
+                prefix,
+                crate::jail::MAX_INDEXED_FILES,
+            );
+            &subpath_files
+        } else if let Some(file_index) = index {
             index_arc = file_index.get_or_build(&resolved_mount, &mount_root);
             &index_arc
         } else {
@@ -1217,5 +1226,9 @@ mod tests {
 
         assert_eq!(resp.entries.len(), 1);
         assert_eq!(resp.entries[0].path, "src/mod.rs");
+        assert!(
+            !jail.has_cached_file_index("repo"),
+            "subpath glob must not trigger a full-workspace file index build"
+        );
     }
 }

@@ -13,8 +13,8 @@ use pc_core::{PcError, PcState, WorkspaceMount};
 
 pub use git::{GitCommandOutput, GitDiffRequest, GitLogRequest, GitStatusRequest};
 pub use jobs::{
-    ExecManageAction, ExecManageRequest, ExecManageResponse, JobPollResult, JobRegistry, JobStatus,
-    JobSummary,
+    ExecManageAction, ExecManageRequest, ExecManageResponse, JobMonitorEntry, JobPollResult,
+    JobRegistry, JobStatus, JobSummary,
 };
 pub use python_and_git::{GitRequest, PythonRunRequest, WarmPythonWorker};
 pub use runner::{
@@ -26,7 +26,7 @@ pub use shell::ShellRunRequest;
 use jobs::SyncSemaphore;
 
 /// Default upper bound on concurrent subprocesses managed by `ExecEngine`.
-pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
+pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 
 /// Zero-trust execution engine providing bounded concurrency, hardened read-only git,
 /// allowlisted shell-free command execution, ergonomic shell execution,
@@ -299,5 +299,16 @@ impl ExecEngine {
     /// Manages background jobs (`list`, `poll` with monotonic byte offsets, `cancel`).
     pub fn exec_manage(&self, req: ExecManageRequest) -> Result<ExecManageResponse, PcError> {
         self.jobs.manage(req)
+    }
+
+    /// Returns live monitoring snapshots for all tracked background jobs
+    /// (`Running` jobs first, then newest started first).
+    pub fn snapshot_jobs(&self, tail_bytes: usize) -> Vec<JobMonitorEntry> {
+        self.jobs.snapshot_jobs(tail_bytes)
+    }
+
+    /// Requests graceful cancellation of a tracked background job by ID.
+    pub fn cancel_job(&self, job_id: &str) -> Result<JobSummary, PcError> {
+        self.jobs.cancel(job_id)
     }
 }

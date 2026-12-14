@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -51,10 +51,10 @@ regex-lite = "0.1"
 pc-metal = { package = "pc-mcp-metal", version = "1.2.0", path = "crates/pc-metal" }
 pc-core = { package = "pc-mcp-core", version = "1.2.0", path = "crates/pc-core" }
 pc-auth = { package = "pc-mcp-auth", version = "1.2.0", path = "crates/pc-auth" }
-pc-workspace = { package = "pc-mcp-workspace", version = "1.2.0", path = "crates/pc-workspace" }
-pc-exec = { package = "pc-mcp-exec", version = "1.2.0", path = "crates/pc-exec" }
+pc-workspace = { package = "pc-mcp-workspace", version = "1.2.1", path = "crates/pc-workspace" }
+pc-exec = { package = "pc-mcp-exec", version = "1.2.1", path = "crates/pc-exec" }
 pc-computer = { package = "pc-mcp-computer", version = "1.2.0", path = "crates/pc-computer" }
-pc-mcp = { package = "pc-mcp-server", version = "1.2.0", path = "crates/pc-mcp" }
+pc-mcp = { package = "pc-mcp-server", version = "1.2.1", path = "crates/pc-mcp" }
 
 [profile.release]
 lto = "fat"

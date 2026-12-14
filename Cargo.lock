@@ -76,7 +76,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "pc-integration-tests"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "pc-mcp-auth",
  "pc-mcp-computer",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "pc-mcp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "pc-mcp-auth",
  "pc-mcp-computer",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "pc-mcp-auth"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "pc-mcp-core",
  "serde",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "pc-mcp-computer"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "pc-mcp-core",
  "serde",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "pc-mcp-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "pc-mcp-metal",
  "serde",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "pc-mcp-exec"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "pc-mcp-core",
  "pc-mcp-metal",
@@ -147,14 +147,14 @@ dependencies = [
 
 [[package]]
 name = "pc-mcp-metal"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pc-mcp-server"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "pc-mcp-auth",
  "pc-mcp-computer",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "pc-mcp-workspace"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "pc-mcp-core",
  "pc-mcp-metal",
