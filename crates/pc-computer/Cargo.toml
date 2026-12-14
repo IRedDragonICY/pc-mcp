@@ -1,0 +1,24 @@
+[package]
+name = "pc-mcp-computer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Linux Computer Use bridge: Wayland/X11 detection, zero-trust guards, AT-SPI2 UI tree, capture/OCR, and guarded input dispatch for pc-mcp"
+
+[lib]
+name = "pc_computer"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+pc-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

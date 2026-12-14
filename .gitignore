@@ -1,0 +1,25 @@
+# Rust build artifacts (Cargo.lock is intentionally tracked for reproducible binary builds)
+target/
+
+# SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Logs, audit trails & runtime data
+*.jsonl
+pc-data/
+
+# Local environment & configuration
+.env
+.env.*
+config.toml
+
+# Release archives
+pc-*.tar.gz
+
+# OS & editor temporary files
+.DS_Store
+*.swp
+*.tmp

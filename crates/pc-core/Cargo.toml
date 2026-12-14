@@ -1,0 +1,25 @@
+[package]
+name = "pc-mcp-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-runtime HTTP/1.1 server, config, zero-trust policy, atomic JSON state store, and live audit logger for pc-mcp"
+
+[lib]
+name = "pc_core"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+pc-metal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }

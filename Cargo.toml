@@ -1,0 +1,76 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pc-metal",
+    "crates/pc-core",
+    "crates/pc-auth",
+    "crates/pc-workspace",
+    "crates/pc-exec",
+    "crates/pc-computer",
+    "crates/pc-mcp",
+    "crates/pc-cli",
+    "tests",
+]
+
+[workspace.package]
+version = "1.2.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["IRedDragonICY <hendik.suwoto@gmail.com>"]
+repository = "https://github.com/IRedDragonICY/pc-mcp"
+homepage = "https://github.com/IRedDragonICY/pc-mcp"
+keywords = ["mcp", "ai", "linux", "oauth", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+description = "Zero-runtime bare-metal Rust MCP bridge & Linux computer-use server (2 MB, no tokio/axum, Codex-style multi-connector TUI) for Gemini, ChatGPT, Codex & Claude"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[workspace.dependencies]
+# Serialization (pinned >= 1.0.157 for RUSTSEC-2026-0649 & RUSTSEC-2026-0650)
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = ">=1.0.157, <2", features = ["raw_value"] }
+
+# Security & Crypto
+sha2 = "0.10"
+subtle = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+# Filesystem & Search
+libc = "0.2"
+regex-lite = "0.1"
+
+# Workspace internal crates (published to crates.io under pc-mcp-* namespace)
+pc-metal = { package = "pc-mcp-metal", version = "1.2.0", path = "crates/pc-metal" }
+pc-core = { package = "pc-mcp-core", version = "1.2.0", path = "crates/pc-core" }
+pc-auth = { package = "pc-mcp-auth", version = "1.2.0", path = "crates/pc-auth" }
+pc-workspace = { package = "pc-mcp-workspace", version = "1.2.0", path = "crates/pc-workspace" }
+pc-exec = { package = "pc-mcp-exec", version = "1.2.0", path = "crates/pc-exec" }
+pc-computer = { package = "pc-mcp-computer", version = "1.2.0", path = "crates/pc-computer" }
+pc-mcp = { package = "pc-mcp-server", version = "1.2.0", path = "crates/pc-mcp" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+opt-level = "z"
+panic = "abort"
+
+# Full LLVM auto-vectorization & inlining on hot metal/MCP/search/workspace crates
+[profile.release.package.pc-mcp-metal]
+opt-level = 3
+[profile.release.package.pc-mcp-core]
+opt-level = 3
+[profile.release.package.pc-mcp-workspace]
+opt-level = 3
+[profile.release.package.pc-mcp-server]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3

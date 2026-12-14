@@ -1,0 +1,29 @@
+[package]
+name = "pc-mcp-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Streamable HTTP + stdio MCP server, pre-serialized schema cache, and fail-closed tool dispatcher for pc-mcp"
+
+[lib]
+name = "pc_mcp"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+pc-metal = { workspace = true }
+pc-core = { workspace = true }
+pc-auth = { workspace = true }
+pc-workspace = { workspace = true }
+pc-exec = { workspace = true }
+pc-computer = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

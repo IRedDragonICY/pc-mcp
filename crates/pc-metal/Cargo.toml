@@ -1,0 +1,22 @@
+[package]
+name = "pc-mcp-metal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Isolated bare-metal Linux epoll/eventfd reactor, AVX2 simdjson scanner, openat2 SafeDir, and mmap kernels for pc-mcp"
+
+[lib]
+name = "pc_metal"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = { workspace = true }
